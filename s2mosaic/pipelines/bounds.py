@@ -1014,6 +1014,7 @@ def run_bounds_pipeline(
                 show_progress=request.show_progress,
                 min_tile_size=min_tile_size,
                 include_observation_count=request.include_observation_count,
+                band_read_workers=request.band_read_workers,
             )
             write_output_sidecar(export_path, sidecar_metadata)
             return result
@@ -1037,6 +1038,7 @@ def run_bounds_pipeline(
             min_tile_size=min_tile_size,
             include_observation_count=request.include_observation_count,
             include_scene_index=request.include_scene_index,
+            band_read_workers=request.band_read_workers,
         )
 
         finalized = finalize_output(

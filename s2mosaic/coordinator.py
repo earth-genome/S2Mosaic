@@ -55,6 +55,8 @@ def mosaic(
     output_path: None = None,
     overwrite: bool = ...,
     tile_workers: Optional[int] = ...,
+    band_read_workers: Optional[int] = ...,
+    separate_scene_index: bool = ...,
     adaptive_tiling: bool = ...,
     show_progress: bool = ...,
 ) -> Tuple[npt.NDArray[Any], Dict[str, Any]]: ...
@@ -100,6 +102,8 @@ def mosaic(
     output_path: None = None,
     overwrite: bool = ...,
     tile_workers: Optional[int] = ...,
+    band_read_workers: Optional[int] = ...,
+    separate_scene_index: bool = ...,
     adaptive_tiling: bool = ...,
     show_progress: bool = ...,
 ) -> Path: ...
@@ -145,6 +149,8 @@ def mosaic(
     output_path: Union[Path, str],
     overwrite: bool = ...,
     tile_workers: Optional[int] = ...,
+    band_read_workers: Optional[int] = ...,
+    separate_scene_index: bool = ...,
     adaptive_tiling: bool = ...,
     show_progress: bool = ...,
 ) -> Path: ...
@@ -189,6 +195,8 @@ def mosaic(
     output_path: Optional[Union[Path, str]] = None,
     overwrite: bool = True,
     tile_workers: Optional[int] = None,
+    band_read_workers: Optional[int] = None,
+    separate_scene_index: bool = False,
     adaptive_tiling: bool = True,
     show_progress: bool = False,
 ) -> Union[Tuple[npt.NDArray[Any], Dict[str, Any]], Path]:
@@ -325,6 +333,19 @@ def mosaic(
             concurrently. Higher values can improve throughput for
             network-bound reads, but increase memory use and simultaneous
             source reads. Defaults to ``min(4, os.cpu_count() or 1)``.
+        band_read_workers (int, optional): Size of the shared thread pool that
+            issues per-band range reads for multi-band mosaics. Reads are
+            network-bound, so more threads raise in-flight requests; the pool is
+            never larger than ``tile_workers * len(bands)`` since extra threads
+            would sit idle. Defaults to 16.
+        separate_scene_index (bool, optional): Grid mode only; requires
+            ``include_scene_index`` and ``return_scene_items``. Keeps the
+            scene-index band out of the mosaic array so spectral (and
+            observation-count) bands stay ``uint16`` instead of the whole array
+            being promoted to ``int32`` (~half the peak memory). The call then
+            returns ``(array, profile, scene_items, scene_index)`` where
+            ``scene_index`` is an ``(H, W)`` ``int16`` array (-1 = no candidate).
+            Defaults to False.
         adaptive_tiling (bool, optional): Split sparse output tiles based on
             the actual cloud-valid contribution masks. Reduces wasted reads for
             irregular AOIs and sparse scene coverage. Defaults to True.
@@ -387,6 +408,8 @@ def mosaic(
         output_path=output_path,
         overwrite=overwrite,
         tile_workers=tile_workers,
+        band_read_workers=band_read_workers,
+        separate_scene_index=separate_scene_index,
         adaptive_tiling=adaptive_tiling,
         show_progress=show_progress,
     ).normalized()

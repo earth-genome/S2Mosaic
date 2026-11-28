@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 
 
+## [Unreleased]
+
+### Added
+- `separate_scene_index` on `mosaic()` (grid mode; requires `include_scene_index` and `return_scene_items`). The scene-index band is returned as its own `(H, W)` `int16` array instead of being appended to the mosaic array, so spectral and observation-count bands stay `uint16` rather than the whole array being promoted to `int32` (about half the peak memory for a 14-band full-tile mosaic). The call returns `(array, profile, scene_items, scene_index)`. Default behaviour is unchanged. New `run_tile_aggregation_split_index()` backs it.
+- `band_read_workers` on `mosaic()` sets the size of the shared per-band range-read thread pool (default 16, unchanged). It is still bounded by `tile_workers * len(bands)`. Reads are network-bound, so this is the lever for in-flight request count when `tile_workers` is raised.
+
 ## [2.0.0b2] - 2026-05-29
 
 ### Fixed

@@ -138,6 +138,8 @@ class MosaicRequest:
     output_path: Optional[Union[Path, str]] = None
     overwrite: bool = True
     tile_workers: Optional[int] = None
+    band_read_workers: Optional[int] = None
+    separate_scene_index: bool = False
     adaptive_tiling: bool = True
     show_progress: bool = False
 
@@ -194,7 +196,22 @@ class MosaicRequest:
             source=self.source,
             include_observation_count=self.include_observation_count,
             include_scene_index=self.include_scene_index,
+            band_read_workers=self.band_read_workers,
         )
+        if not isinstance(self.separate_scene_index, bool):
+            raise ValueError(
+                f"separate_scene_index must be a bool, got {self.separate_scene_index}"
+            )
+        if self.separate_scene_index:
+            if self.grid_id is None:
+                raise ValueError("separate_scene_index is only supported in grid_id mode")
+            if not (self.include_scene_index and self.return_scene_items):
+                raise ValueError(
+                    "separate_scene_index requires include_scene_index=True and "
+                    "return_scene_items=True"
+                )
+            if self.output_dir is not None or self.output_path is not None:
+                raise ValueError("separate_scene_index requires an in-memory result")
         if self.ocm_tuning is not None:
             self.ocm_tuning.validate()
 
@@ -251,6 +268,7 @@ def validate_inputs(
     source: str = SOURCE_MPC,
     include_observation_count: bool = False,
     include_scene_index: bool = False,
+    band_read_workers: Optional[int] = None,
 ) -> None:
     from pyproj import CRS as PyprojCRS
 
@@ -358,6 +376,14 @@ def validate_inputs(
             raise ValueError(
                 f"tile_workers must be a positive integer or None, got {tile_workers}"
             )
+    if band_read_workers is not None and (
+        isinstance(band_read_workers, bool)
+        or not isinstance(band_read_workers, int)
+        or band_read_workers < 1
+    ):
+        raise ValueError(
+            f"band_read_workers must be a positive integer or None, got {band_read_workers}"
+        )
     if not isinstance(adaptive_tiling, bool):
         raise ValueError(f"adaptive_tiling must be a bool, got {adaptive_tiling}")
     if not isinstance(include_observation_count, bool):
