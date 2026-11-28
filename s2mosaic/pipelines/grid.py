@@ -9,7 +9,11 @@ import numpy.typing as npt
 import pandas as pd
 from tqdm.auto import tqdm
 
-from ..aggregation import run_tile_aggregation, write_tile_aggregation_geotiff
+from ..aggregation import (
+    run_tile_aggregation,
+    run_tile_aggregation_split_index,
+    write_tile_aggregation_geotiff,
+)
 from ..streaming import iter_ordered_fetches
 from ..config import CLOUD_MASK_OCM, MOSAIC_FIRST, MosaicRequest
 from ..masking import OcmTuning
@@ -51,6 +55,7 @@ def run_grid_pipeline(
 ) -> Union[
     Tuple[npt.NDArray[Any], Dict[str, Any]],
     Tuple[npt.NDArray[Any], Dict[str, Any], List[Any]],
+    Tuple[npt.NDArray[Any], Dict[str, Any], List[Any], npt.NDArray[Any]],
     Path,
 ]:
     """Grid-id mode pipeline. Called from mosaic() for full-MGRS mosaics."""
@@ -194,16 +199,23 @@ def run_grid_pipeline(
         resolution=request.resolution,
         cloud_mask=request.cloud_mask,
         tile_workers=request.tile_workers,
+        band_read_workers=request.band_read_workers,
         adaptive_tiling=request.adaptive_tiling,
         show_progress=request.show_progress,
         include_observation_count=request.include_observation_count,
         include_scene_index=request.include_scene_index,
+        separate_scene_index=request.separate_scene_index,
     )
     sidecar_metadata["dropped_scenes"] = asset_dropped + dropped_scenes
     if export_path is not None:
         write_output_sidecar(export_path, sidecar_metadata)
         return export_path
     assert mosaic is not None
+    scene_index: Optional[npt.NDArray[Any]] = None
+    if isinstance(mosaic, tuple):
+        mosaic, scene_index = mosaic
+        if output_coverage_mask is not None:
+            scene_index[~np.asarray(output_coverage_mask, dtype=bool)] = -1
     finalized = finalize_output(
         array=mosaic,
         profile=profile,
@@ -211,7 +223,7 @@ def run_grid_pipeline(
         coverage_mask=output_coverage_mask,
         export_path=export_path,
         include_observation_count=request.include_observation_count,
-        include_scene_index=request.include_scene_index,
+        include_scene_index=request.include_scene_index and scene_index is None,
     )
     if request.return_scene_items:
         # ``sorted_items`` is a DataFrame with one row per scene in the order
@@ -223,6 +235,8 @@ def run_grid_pipeline(
         scene_items = list(sorted_items[ITEM_COL].tolist())
         assert isinstance(finalized, tuple)
         arr, prof = finalized
+        if scene_index is not None:
+            return arr, prof, scene_items, scene_index
         return arr, prof, scene_items
     return finalized
 
@@ -253,7 +267,13 @@ def stream_mosaic_pipeline(
     show_progress: bool = False,
     include_observation_count: bool = False,
     include_scene_index: bool = False,
-) -> Tuple[Optional[npt.NDArray[Any]], Dict[str, Any], List[Dict[str, str]]]:
+    band_read_workers: Optional[int] = None,
+    separate_scene_index: bool = False,
+) -> Tuple[
+    Optional[Union[npt.NDArray[Any], Tuple[npt.NDArray[Any], npt.NDArray[Any]]]],
+    Dict[str, Any],
+    List[Dict[str, str]],
+]:
     """Tile-streamed mosaic for grid_id mode.
 
     Replaces the old in-memory ``download_bands_pool`` path. Peak working
@@ -265,6 +285,9 @@ def stream_mosaic_pipeline(
     stops once every coverable pixel has at least that many valid observations.
     ``first`` stops once every coverable pixel has its first observation, or
     once ``first_coverage_target`` (a fraction of in-coverage pixels) is met.
+
+    With ``separate_scene_index`` the returned mosaic is the tuple
+    ``(array, scene_index)`` instead of a single array (see ``mosaic``).
     """
     if source is None:
         from ..sources import AWS
@@ -443,12 +466,15 @@ def stream_mosaic_pipeline(
         output_dtype: np.dtype[Any] = out_dtype
         if include_observation_count:
             output_dtype = np.promote_types(output_dtype, np.dtype(np.uint16))
-        if include_scene_index:
+        # With ``separate_scene_index`` the index band lives in its own int16
+        # array, so the main output keeps its native (uint16/uint8) dtype.
+        index_in_array = include_scene_index and not separate_scene_index
+        if index_in_array:
             output_dtype = np.promote_types(output_dtype, np.dtype(np.int32))
         output_bands_count = (
             bands_count
             + (1 if include_observation_count else 0)
-            + (1 if include_scene_index else 0)
+            + (1 if index_in_array else 0)
         )
         last_profile["dtype"] = output_dtype
         last_profile["count"] = output_bands_count
@@ -489,10 +515,11 @@ def stream_mosaic_pipeline(
                 show_progress=show_progress,
                 min_tile_size=min_tile_size,
                 include_observation_count=include_observation_count,
+                band_read_workers=band_read_workers,
             )
             return None, last_profile, dropped_scenes
 
-        out = run_tile_aggregation(
+        agg_kwargs: Dict[str, Any] = dict(
             masks=masks,
             read_fn=read_fn,
             bands_count=bands_count,
@@ -510,8 +537,16 @@ def stream_mosaic_pipeline(
             show_progress=show_progress,
             min_tile_size=min_tile_size,
             include_observation_count=include_observation_count,
-            include_scene_index=include_scene_index,
+            band_read_workers=band_read_workers,
         )
+        out: Union[npt.NDArray[Any], Tuple[npt.NDArray[Any], npt.NDArray[Any]]]
+        if separate_scene_index:
+            out = run_tile_aggregation_split_index(**agg_kwargs)
+        else:
+            out = run_tile_aggregation(
+                include_scene_index=include_scene_index, **agg_kwargs
+            )
+        # With ``separate_scene_index`` ``out`` is ``(array, scene_index)``.
         return out, last_profile, dropped_scenes
     finally:
         close = getattr(read_fn, "close", None)

@@ -997,7 +997,7 @@ def _expected_reads_upper_bound(
     return total
 
 
-def run_tile_aggregation(
+def _aggregate_tiles(
     masks: List[Optional[npt.NDArray[Any]]],
     read_fn: ReaderFn,
     bands_count: int,
@@ -1017,7 +1017,9 @@ def run_tile_aggregation(
     min_tile_size: int = DEFAULT_ADAPTIVE_TILE_MIN_SIZE,
     include_observation_count: bool = False,
     include_scene_index: bool = False,
-) -> npt.NDArray[Any]:
+    band_read_workers: Optional[int] = None,
+    separate_scene_index: bool = False,
+) -> Tuple[npt.NDArray[Any], Optional[npt.NDArray[np.int16]]]:
     """Generic streaming aggregation. Called by both grid_id and bounds modes.
 
     ``out_dtype`` is the pipeline's final output dtype (``uint16`` for
@@ -1033,19 +1035,38 @@ def run_tile_aggregation(
     When ``include_scene_index`` is true, an additional final band carries
     the per-pixel chosen-scene index (-1 = no candidate). Output dtype is
     promoted to at least ``int32`` to round-trip the sentinel.
+
+    When ``separate_scene_index`` is also true (requires ``include_scene_index``)
+    the index band is *not* appended to the output array. It is returned as a
+    separate ``(height, width)`` ``int16`` array, so the main array keeps its
+    uint16/uint8 dtype instead of being promoted to ``int32`` (~half the
+    memory). The return value is then ``(array, scene_index)``.
+
+    ``band_read_workers`` overrides the shared band-read thread pool size
+    (default :data:`DEFAULT_BAND_READ_WORKERS`).
     """
+    if separate_scene_index and not include_scene_index:
+        raise ValueError("separate_scene_index requires include_scene_index")
+    scene_index: Optional[npt.NDArray[np.int16]] = None
+    if separate_scene_index:
+        if len(masks) > np.iinfo(np.int16).max:
+            raise ValueError(
+                f"{len(masks)} scenes overflow the int16 scene index"
+            )
+        scene_index = np.full((height, width), -1, dtype=np.int16)
+    index_in_array = include_scene_index and not separate_scene_index
     output_bands_count = (
         bands_count
         + (1 if include_observation_count else 0)
-        + (1 if include_scene_index else 0)
+        + (1 if index_in_array else 0)
     )
     output_dtype = out_dtype
     if include_observation_count:
         output_dtype = np.promote_types(output_dtype, np.dtype(np.uint16))
-    if include_scene_index:
+    if index_in_array:
         output_dtype = np.promote_types(output_dtype, np.dtype(np.int32))
     out = np.zeros((output_bands_count, height, width), dtype=output_dtype)
-    if include_scene_index:
+    if index_in_array:
         # Initialise the scene-index band to the no-data sentinel so tiles
         # outside ``coverage_mask`` (which never get written) decode as -1
         # rather than the spectral-band 0 fill.
@@ -1070,10 +1091,118 @@ def run_tile_aggregation(
         min_tile_size=min_tile_size,
         include_observation_count=include_observation_count,
         include_scene_index=include_scene_index,
+        band_read_workers=band_read_workers,
     ):
         r, c, h, w = spec
-        out[:, r : r + h, c : c + w] = tile_data
+        if scene_index is not None:
+            # Tiles still carry the index as their last (int32) band.
+            out[:, r : r + h, c : c + w] = tile_data[:output_bands_count]
+            scene_index[r : r + h, c : c + w] = tile_data[output_bands_count]
+        else:
+            out[:, r : r + h, c : c + w] = tile_data
+    return out, scene_index
+
+
+def run_tile_aggregation(
+    masks: List[Optional[npt.NDArray[Any]]],
+    read_fn: ReaderFn,
+    bands_count: int,
+    height: int,
+    width: int,
+    coverage_mask: npt.NDArray[Any],
+    mosaic_method: str,
+    percentile: Optional[float],
+    tile_size: int,
+    tile_workers: Optional[int],
+    out_dtype: "np.dtype[Any]" = DEFAULT_OUTPUT_DTYPE,
+    min_observations: Optional[int] = None,
+    max_observations: Optional[int] = None,
+    adaptive_tiling: bool = True,
+    tile_specs: Optional[List[Tuple[int, int, int, int]]] = None,
+    show_progress: bool = False,
+    min_tile_size: int = DEFAULT_ADAPTIVE_TILE_MIN_SIZE,
+    include_observation_count: bool = False,
+    include_scene_index: bool = False,
+    band_read_workers: Optional[int] = None,
+) -> npt.NDArray[Any]:
+    """Streaming aggregation into one output array. See :func:`_aggregate_tiles`."""
+    out, _ = _aggregate_tiles(
+        masks=masks,
+        read_fn=read_fn,
+        bands_count=bands_count,
+        height=height,
+        width=width,
+        coverage_mask=coverage_mask,
+        mosaic_method=mosaic_method,
+        percentile=percentile,
+        tile_size=tile_size,
+        tile_workers=tile_workers,
+        out_dtype=out_dtype,
+        min_observations=min_observations,
+        max_observations=max_observations,
+        adaptive_tiling=adaptive_tiling,
+        tile_specs=tile_specs,
+        show_progress=show_progress,
+        min_tile_size=min_tile_size,
+        include_observation_count=include_observation_count,
+        include_scene_index=include_scene_index,
+        band_read_workers=band_read_workers,
+        separate_scene_index=False,
+    )
     return out
+
+
+def run_tile_aggregation_split_index(
+    masks: List[Optional[npt.NDArray[Any]]],
+    read_fn: ReaderFn,
+    bands_count: int,
+    height: int,
+    width: int,
+    coverage_mask: npt.NDArray[Any],
+    mosaic_method: str,
+    percentile: Optional[float],
+    tile_size: int,
+    tile_workers: Optional[int],
+    out_dtype: "np.dtype[Any]" = DEFAULT_OUTPUT_DTYPE,
+    min_observations: Optional[int] = None,
+    max_observations: Optional[int] = None,
+    adaptive_tiling: bool = True,
+    tile_specs: Optional[List[Tuple[int, int, int, int]]] = None,
+    show_progress: bool = False,
+    min_tile_size: int = DEFAULT_ADAPTIVE_TILE_MIN_SIZE,
+    include_observation_count: bool = False,
+    band_read_workers: Optional[int] = None,
+) -> Tuple[npt.NDArray[Any], npt.NDArray[np.int16]]:
+    """Like :func:`run_tile_aggregation` with the scene index kept separate.
+
+    Returns ``(array, scene_index)``: ``array`` keeps its uint16/uint8 dtype and
+    ``scene_index`` is an ``(height, width)`` int16 array (-1 = no candidate).
+    """
+    out, scene_index = _aggregate_tiles(
+        masks=masks,
+        read_fn=read_fn,
+        bands_count=bands_count,
+        height=height,
+        width=width,
+        coverage_mask=coverage_mask,
+        mosaic_method=mosaic_method,
+        percentile=percentile,
+        tile_size=tile_size,
+        tile_workers=tile_workers,
+        out_dtype=out_dtype,
+        min_observations=min_observations,
+        max_observations=max_observations,
+        adaptive_tiling=adaptive_tiling,
+        tile_specs=tile_specs,
+        show_progress=show_progress,
+        min_tile_size=min_tile_size,
+        include_observation_count=include_observation_count,
+        include_scene_index=True,
+        band_read_workers=band_read_workers,
+        separate_scene_index=True,
+    )
+    assert scene_index is not None
+    return out, scene_index
 
 
 def _drain_with_requeue(
@@ -1157,6 +1286,7 @@ def iter_tile_aggregation(
     min_tile_size: int = DEFAULT_ADAPTIVE_TILE_MIN_SIZE,
     include_observation_count: bool = False,
     include_scene_index: bool = False,
+    band_read_workers: Optional[int] = None,
 ) -> Iterator[Tuple[Tuple[int, int, int, int], npt.NDArray[Any]]]:
     """Yield aggregated output tiles without allocating the full mosaic.
 
@@ -1215,8 +1345,15 @@ def iter_tile_aggregation(
         raise ValueError(f"Unknown mosaic_method: {mosaic_method}")
 
     n_workers = tile_workers if tile_workers is not None else DEFAULT_TILE_WORKERS
+    # Never more band threads than tile workers can use at once: each tile
+    # worker fans out at most ``bands_count`` reads.
+    band_read_cap = (
+        band_read_workers
+        if band_read_workers is not None
+        else DEFAULT_BAND_READ_WORKERS
+    )
     band_read_workers = (
-        min(DEFAULT_BAND_READ_WORKERS, max(bands_count, n_workers * bands_count))
+        min(band_read_cap, max(bands_count, n_workers * bands_count))
         if bands_count > 1
         else 0
     )
@@ -1353,6 +1490,7 @@ def write_tile_aggregation_geotiff(
     show_progress: bool = False,
     min_tile_size: int = DEFAULT_ADAPTIVE_TILE_MIN_SIZE,
     include_observation_count: bool = False,
+    band_read_workers: Optional[int] = None,
 ) -> Path:
     """Aggregate tiles and write them directly into a GeoTIFF.
 
@@ -1412,6 +1550,7 @@ def write_tile_aggregation_geotiff(
                     show_progress=show_progress,
                     min_tile_size=min_tile_size,
                     include_observation_count=include_observation_count,
+                    band_read_workers=band_read_workers,
                 ):
                     r, c, h, w = spec
                     if output_coverage_mask is not None:

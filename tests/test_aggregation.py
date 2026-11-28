@@ -19,6 +19,7 @@ from s2mosaic.aggregation import (
     adaptive_tile_specs_for_masks,
     iter_tile_aggregation,
     run_tile_aggregation,
+    run_tile_aggregation_split_index,
     write_tile_aggregation_geotiff,
 )
 
@@ -1558,3 +1559,117 @@ class TestDrainWithRequeue:
                 )
             )
         assert calls["count"] == 1
+
+
+class TestSeparateSceneIndex:
+    """``separate_scene_index`` must equal the in-array index band, with less memory."""
+
+    H, W = 9, 11
+    N_SCENES, BANDS = 4, 3
+
+    def _inputs(self):
+        rng = np.random.default_rng(7)
+        scenes = rng.integers(1, 5000, (self.N_SCENES, self.BANDS, self.H, self.W)).astype(
+            np.uint16
+        )
+        masks = [rng.random((self.H, self.W)) > 0.4 for _ in range(self.N_SCENES)]
+        masks[0][:] = False  # a scene with no contribution
+        coverage = np.ones((self.H, self.W), dtype=bool)
+        coverage[:, -2:] = False
+
+        def read_fn(scene_idx, band_idx, spec):
+            r, c, h, w = spec
+            return scenes[scene_idx, band_idx, r : r + h, c : c + w]
+
+        return masks, read_fn, coverage
+
+    def _run(self, method, split=False, **kwargs):
+        masks, read_fn, coverage = self._inputs()
+        fn = run_tile_aggregation_split_index if split else run_tile_aggregation
+        extra = {} if split else {"include_scene_index": True}
+        return fn(
+            masks=masks,
+            read_fn=read_fn,
+            bands_count=self.BANDS,
+            height=self.H,
+            width=self.W,
+            coverage_mask=coverage,
+            mosaic_method=method,
+            percentile=None,
+            tile_size=4,
+            tile_workers=2,
+            include_observation_count=True,
+            adaptive_tiling=False,
+            **extra,
+            **kwargs,
+        )
+
+    @pytest.mark.parametrize("method", ["medoid", "first"])
+    def test_matches_in_array_index_band(self, method):
+        legacy = self._run(method)
+        array, index = self._run(method, split=True)
+
+        assert legacy.dtype == np.int32
+        assert array.dtype == np.uint16
+        assert index.dtype == np.int16
+        assert array.shape == (self.BANDS + 1, self.H, self.W)
+        assert index.shape == (self.H, self.W)
+        np.testing.assert_array_equal(array, legacy[:-1])
+        np.testing.assert_array_equal(index, legacy[-1])
+        assert (index == -1).any() and (index >= 0).any()
+
+
+class TestBandReadWorkers:
+    """The band-read pool is sized by ``band_read_workers`` but never above tile*bands."""
+
+    @staticmethod
+    def _pool_sizes(monkeypatch, bands, tile_workers, band_read_workers):
+        sizes = []
+        real = aggregation_mod.ThreadPoolExecutor
+
+        def recording(*args, **kwargs):
+            sizes.append(kwargs.get("max_workers", args[0] if args else None))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(aggregation_mod, "ThreadPoolExecutor", recording)
+
+        def read_fn(scene_idx, band_idx, spec):
+            _, _, h, w = spec
+            return np.ones((h, w), dtype=np.uint16)
+
+        list(
+            aggregation_mod.iter_tile_aggregation(
+                masks=[np.ones((4, 4), dtype=bool)],
+                read_fn=read_fn,
+                bands_count=bands,
+                height=4,
+                width=4,
+                coverage_mask=np.ones((4, 4), dtype=bool),
+                mosaic_method="first",
+                percentile=None,
+                tile_size=4,
+                tile_workers=tile_workers,
+                adaptive_tiling=False,
+                band_read_workers=band_read_workers,
+            )
+        )
+        return sizes
+
+    def test_default_cap_is_16(self, monkeypatch):
+        # tile*bands = 32 would allow more; the default cap holds it at 16.
+        assert self._pool_sizes(monkeypatch, 8, 4, None)[0] == 16
+
+    def test_override_raises_cap(self, monkeypatch):
+        assert self._pool_sizes(monkeypatch, 8, 4, 24)[0] == 24
+
+    def test_override_is_bounded_by_tile_times_bands(self, monkeypatch):
+        assert self._pool_sizes(monkeypatch, 8, 4, 100)[0] == 32
+
+    def test_validation_rejects_non_positive(self):
+        from s2mosaic.config import MosaicRequest
+
+        req = MosaicRequest(
+            grid_id="18SUJ", start_year=2025, band_read_workers=0
+        ).normalized()
+        with pytest.raises(ValueError, match="band_read_workers"):
+            req.validate()
